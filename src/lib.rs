@@ -26,19 +26,20 @@ pub mod wal;
 
 pub use error::CollectorError;
 pub use forwarder::{
-    apply_collector_startup_sandbox, build_collector_sandbox_policy, build_tls_client_config,
-    build_tls_server_config, decode_wal_ack_frame, CollectorSandboxConfig, MtlsForwarder,
-    MtlsForwarderConfig, DEFAULT_COLLECTOR_CONFIG_DIR, DEFAULT_COLLECTOR_STATE_DIR,
-    LEGACY_COLLECTOR_CONFIG_DIR, LEGACY_COLLECTOR_STATE_DIR,
+    apply_collector_startup_sandbox, apply_collector_startup_sandbox_report,
+    build_collector_sandbox_policy, build_tls_client_config, build_tls_server_config,
+    decode_wal_ack_frame, CollectorSandboxConfig, MtlsForwarder, MtlsForwarderConfig,
+    DEFAULT_COLLECTOR_CONFIG_DIR, DEFAULT_COLLECTOR_STATE_DIR, LEGACY_COLLECTOR_CONFIG_DIR,
+    LEGACY_COLLECTOR_STATE_DIR,
 };
 #[cfg(unix)]
 pub use ingest::serve_muob_unix_once;
 pub use ingest::{
     build_otlp_router, compute_log_dedup_hash, handle_muob_connection, normalize_single_line_logs,
     parse_otlp_logs_json, parse_otlp_metrics_json, parse_otlp_traces_json, serve_muob_tcp_listener,
-    serve_muob_tcp_once, CollectorIngestState, IngestBatchOutcome, IngestConfig, IngestState,
-    LineDeduplicator, OtlpIngestResponse, DEFAULT_LOG_DEDUP_CAPACITY, DEFAULT_MUOB_TCP_ADDR,
-    DEFAULT_OTLP_HTTP_ADDR,
+    serve_muob_tcp_once, serve_otlp_mtls_listener, CollectorIngestState, IngestBatchOutcome,
+    IngestConfig, IngestState, LineDeduplicator, OtlpIngestResponse, DEFAULT_LOG_DEDUP_CAPACITY,
+    DEFAULT_MUOB_TCP_ADDR, DEFAULT_OTLP_HTTP_ADDR,
 };
 pub use scrubber::{is_high_priority_log, EdgeSecretScrubber, ScrubbedArrowBatch};
 pub use wal::{

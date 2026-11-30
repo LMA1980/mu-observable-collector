@@ -1,9 +1,9 @@
 use mu_observable_collector::{
-    apply_collector_startup_sandbox, build_otlp_router, env_var_first_with, resolve_preferred_path,
-    serve_muob_tcp_listener, CollectorIngestState, CollectorSandboxConfig, EdgeRingWal,
-    EdgeSecretScrubber, IngestConfig, MtlsForwarder, MtlsForwarderConfig,
-    DEFAULT_COLLECTOR_CONFIG_DIR, DEFAULT_COLLECTOR_STATE_DIR, DEFAULT_MAX_AGE_SECS,
-    DEFAULT_MAX_WAL_BYTES, DEFAULT_WAL_MAX_MB, LEGACY_COLLECTOR_CONFIG_DIR,
+    apply_collector_startup_sandbox_report, build_otlp_router, build_tls_server_config,
+    env_var_first_with, resolve_preferred_path, serve_muob_tcp_listener, serve_otlp_mtls_listener,
+    CollectorIngestState, CollectorSandboxConfig, EdgeRingWal, EdgeSecretScrubber, IngestConfig,
+    MtlsForwarder, MtlsForwarderConfig, DEFAULT_COLLECTOR_CONFIG_DIR, DEFAULT_COLLECTOR_STATE_DIR,
+    DEFAULT_MAX_AGE_SECS, DEFAULT_MAX_WAL_BYTES, DEFAULT_WAL_MAX_MB, LEGACY_COLLECTOR_CONFIG_DIR,
     LEGACY_COLLECTOR_STATE_DIR,
 };
 use std::path::{Path, PathBuf};
@@ -17,6 +17,10 @@ const DEFAULT_TLS_CERT_PATH: &str = "/etc/mu-observable-collector/tls/client.crt
 const LEGACY_TLS_CERT_PATH: &str = "/etc/muobserve-collector/tls/client.crt";
 const DEFAULT_TLS_KEY_PATH: &str = "/etc/mu-observable-collector/tls/client.key";
 const LEGACY_TLS_KEY_PATH: &str = "/etc/muobserve-collector/tls/client.key";
+const DEFAULT_TLS_SERVER_CERT_PATH: &str = "/etc/mu-observable-collector/tls/server.crt";
+const LEGACY_TLS_SERVER_CERT_PATH: &str = "/etc/muobserve-collector/tls/server.crt";
+const DEFAULT_TLS_SERVER_KEY_PATH: &str = "/etc/mu-observable-collector/tls/server.key";
+const LEGACY_TLS_SERVER_KEY_PATH: &str = "/etc/muobserve-collector/tls/server.key";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CollectorBootstrapConfig {
@@ -30,7 +34,17 @@ struct CollectorBootstrapConfig {
     ca_cert_path: PathBuf,
     client_cert_path: PathBuf,
     client_key_path: PathBuf,
+    server_cert_path: PathBuf,
+    server_key_path: PathBuf,
     log_files: Vec<PathBuf>,
+}
+
+fn parse_bool_flag(raw: &str, default: bool) -> bool {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
 }
 
 impl CollectorBootstrapConfig {
@@ -47,6 +61,10 @@ impl CollectorBootstrapConfig {
             Path::new(LEGACY_TLS_CERT_PATH),
             Path::new(DEFAULT_TLS_KEY_PATH),
             Path::new(LEGACY_TLS_KEY_PATH),
+            Path::new(DEFAULT_TLS_SERVER_CERT_PATH),
+            Path::new(LEGACY_TLS_SERVER_CERT_PATH),
+            Path::new(DEFAULT_TLS_SERVER_KEY_PATH),
+            Path::new(LEGACY_TLS_SERVER_KEY_PATH),
         )
     }
 
@@ -63,6 +81,10 @@ impl CollectorBootstrapConfig {
         legacy_tls_cert: &Path,
         default_tls_key: &Path,
         legacy_tls_key: &Path,
+        default_tls_server_cert: &Path,
+        legacy_tls_server_cert: &Path,
+        default_tls_server_key: &Path,
+        legacy_tls_server_key: &Path,
     ) -> Self
     where
         F: FnMut(&str) -> Option<String>,
@@ -80,7 +102,7 @@ impl CollectorBootstrapConfig {
             ],
             &mut lookup,
         )
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        .is_none_or(|v| parse_bool_flag(&v, true));
 
         let state_dir = env_var_first_with(
             &["MU_OBSERVABLE_COLLECTOR_STATE_DIR", "MUOBSERVE_STATE_DIR"],
@@ -162,6 +184,30 @@ impl CollectorBootstrapConfig {
         .map(PathBuf::from)
         .unwrap_or_else(|| resolve_preferred_path(default_tls_key, legacy_tls_key));
 
+        let server_cert_path = env_var_first_with(
+            &[
+                "MU_OBSERVABLE_COLLECTOR_TLS_SERVER_CERT",
+                "MUOBSERVE_TLS_SERVER_CERT",
+                "MU_OBSERVABLE_COLLECTOR_SERVER_CERT",
+                "MUOBSERVE_SERVER_CERT",
+            ],
+            &mut lookup,
+        )
+        .map(PathBuf::from)
+        .unwrap_or_else(|| resolve_preferred_path(default_tls_server_cert, legacy_tls_server_cert));
+
+        let server_key_path = env_var_first_with(
+            &[
+                "MU_OBSERVABLE_COLLECTOR_TLS_SERVER_KEY",
+                "MUOBSERVE_TLS_SERVER_KEY",
+                "MU_OBSERVABLE_COLLECTOR_SERVER_KEY",
+                "MUOBSERVE_SERVER_KEY",
+            ],
+            &mut lookup,
+        )
+        .map(PathBuf::from)
+        .unwrap_or_else(|| resolve_preferred_path(default_tls_server_key, legacy_tls_server_key));
+
         let log_files = env_var_first_with(
             &[
                 "MU_OBSERVABLE_COLLECTOR_LOG_FILES",
@@ -192,13 +238,14 @@ impl CollectorBootstrapConfig {
             ca_cert_path,
             client_cert_path,
             client_key_path,
+            server_cert_path,
+            server_key_path,
             log_files,
         }
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -210,18 +257,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let default_sandbox = CollectorSandboxConfig::default();
     let arch = default_sandbox.arch.clone();
 
+    let tls_dir = boot
+        .ca_cert_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf);
+
     let sandbox_cfg = CollectorSandboxConfig {
         node_id: boot.node_id.clone(),
         state_dir: boot.state_dir.clone(),
         config_dir: boot.config_dir.clone(),
+        wal_path: boot.wal_path.clone(),
+        log_files: boot.log_files.clone(),
+        tls_dir,
         enforce_landlock_on_linux: boot.enforce_landlock,
         ..default_sandbox
     };
-    let plan = apply_collector_startup_sandbox(&sandbox_cfg)?;
+    // Apply self-sandbox on the main thread before building the Tokio runtime so all worker
+    // threads inherit Landlock, PR_SET_NO_NEW_PRIVS, and RLIMIT_MEMLOCK.
+    let (plan, sandbox_report) = apply_collector_startup_sandbox_report(&sandbox_cfg)?;
+    let landlock_enforced = sandbox_report.landlock.as_ref().is_some_and(|l| l.enforced);
+    let landlock_status = sandbox_report
+        .landlock
+        .as_ref()
+        .map_or("Disabled", |l| l.status.as_str());
     tracing::info!(
         node_id = %boot.node_id,
         arch = %arch,
         landlock_rules = plan.landlock_rules.len(),
+        landlock_enforced,
+        landlock_status,
+        no_new_privs = sandbox_report.no_new_privs,
+        memlock_bytes = sandbox_report.memlock_bytes,
+        active_lsms = ?sandbox_report.mac_posture.active_lsms,
+        selinux_enforcing = sandbox_report.mac_posture.selinux_enforcing,
+        apparmor_active = sandbox_report.mac_posture.apparmor_active,
         wal_ceiling_mib = DEFAULT_WAL_MAX_MB,
         "mu-observable-collector v{} initialized under MuIsolation KernelSandbox",
         env!("CARGO_PKG_VERSION")
@@ -233,91 +303,121 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let serve_mode = !has_explicit_subcommand;
 
     if serve_mode {
-        let wal = if let Some(ref path) = boot.wal_path {
-            EdgeRingWal::open(path, DEFAULT_MAX_WAL_BYTES, DEFAULT_MAX_AGE_SECS)?
-        } else {
-            EdgeRingWal::in_memory(DEFAULT_MAX_WAL_BYTES, DEFAULT_MAX_AGE_SECS)
-        };
-        let wal = Arc::new(Mutex::new(wal));
-
-        if let Some(upstream_addr) = boot.upstream_addr {
-            let fwd_cfg = MtlsForwarderConfig {
-                upstream_addr: upstream_addr.clone(),
-                server_name: boot.server_name,
-                ca_cert_path: boot.ca_cert_path,
-                client_cert_path: boot.client_cert_path,
-                client_key_path: boot.client_key_path,
-                initial_backoff_ms: 100,
-                max_backoff_ms: 5_000,
-                max_retries: 4,
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()?;
+        rt.block_on(async move {
+            let wal = if let Some(ref path) = boot.wal_path {
+                EdgeRingWal::open(path, DEFAULT_MAX_WAL_BYTES, DEFAULT_MAX_AGE_SECS)?
+            } else {
+                EdgeRingWal::in_memory(DEFAULT_MAX_WAL_BYTES, DEFAULT_MAX_AGE_SECS)
             };
-            match MtlsForwarder::new(fwd_cfg, wal.clone()) {
-                Ok(forwarder) => {
-                    tracing::info!(%upstream_addr, "Spawned step-ca mTLS upstream batch forwarder");
-                    tokio::spawn(async move {
-                        let mut interval = tokio::time::interval(Duration::from_secs(2));
-                        loop {
-                            interval.tick().await;
-                            if let Err(e) = forwarder.forward_with_backoff().await {
-                                tracing::debug!(error = %e, "Upstream WAL flush deferred");
+            let wal = Arc::new(Mutex::new(wal));
+
+            if let Some(upstream_addr) = boot.upstream_addr {
+                let fwd_cfg = MtlsForwarderConfig {
+                    upstream_addr: upstream_addr.clone(),
+                    server_name: boot.server_name,
+                    ca_cert_path: boot.ca_cert_path.clone(),
+                    client_cert_path: boot.client_cert_path,
+                    client_key_path: boot.client_key_path,
+                    initial_backoff_ms: 100,
+                    max_backoff_ms: 5_000,
+                    max_retries: 4,
+                };
+                match MtlsForwarder::new(fwd_cfg, wal.clone()) {
+                    Ok(forwarder) => {
+                        tracing::info!(%upstream_addr, "Spawned step-ca mTLS upstream batch forwarder");
+                        tokio::spawn(async move {
+                            let mut interval = tokio::time::interval(Duration::from_secs(2));
+                            loop {
+                                interval.tick().await;
+                                if let Err(e) = forwarder.forward_with_backoff().await {
+                                    tracing::debug!(error = %e, "Upstream WAL flush deferred");
+                                }
                             }
-                        }
-                    });
-                }
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        %upstream_addr,
-                        "Failed to initialize step-ca mTLS upstream batch forwarder"
-                    );
-                }
-            }
-        }
-
-        let scrubber = EdgeSecretScrubber::from_env_vars([
-            "GITHUB_WEBHOOK_SECRET",
-            "GITHUB_TOKEN",
-            "MU_OBSERVABLE_COLLECTOR_SECRET_TOKEN",
-            "MUOBSERVE_SECRET_TOKEN",
-        ]);
-        let state = CollectorIngestState::new(wal, Arc::new(scrubber), boot.node_id, arch);
-
-        for log_path in boot.log_files {
-            spawn_log_file_tailer(log_path, state.clone());
-        }
-
-        let ingest_cfg = IngestConfig::from_env();
-
-        let http_listener = tokio::net::TcpListener::bind(&ingest_cfg.otlp_http_addr).await?;
-        let muob_listener = tokio::net::TcpListener::bind(&ingest_cfg.muob_tcp_addr).await?;
-
-        tracing::info!(
-            otlp_http_addr = %ingest_cfg.otlp_http_addr,
-            "Listening for OTLP/HTTP telemetry"
-        );
-        tracing::info!(
-            muob_tcp_addr = %ingest_cfg.muob_tcp_addr,
-            "Listening for native MUOB Arrow IPC telemetry"
-        );
-
-        let http_server = axum::serve(http_listener, build_otlp_router(state.clone()));
-        let muob_server = serve_muob_tcp_listener(muob_listener, state);
-
-        tokio::select! {
-            res = http_server => {
-                if let Err(e) = res {
-                    tracing::error!(error = %e, "OTLP/HTTP server terminated with error");
+                        });
+                    }
+                    Err(e) => {
+                        tracing::error!(
+                            error = %e,
+                            %upstream_addr,
+                            "Failed to initialize step-ca mTLS upstream batch forwarder"
+                        );
+                    }
                 }
             }
-            res = muob_server => {
-                if let Err(e) = res {
-                    tracing::error!(error = %e, "MUOB Arrow IPC TCP server terminated with error");
+
+            let scrubber = EdgeSecretScrubber::from_env_vars([
+                "GITHUB_WEBHOOK_SECRET",
+                "GITHUB_TOKEN",
+                "MU_OBSERVABLE_COLLECTOR_SECRET_TOKEN",
+                "MUOBSERVE_SECRET_TOKEN",
+            ]);
+            let state = CollectorIngestState::new(wal, Arc::new(scrubber), boot.node_id, arch);
+
+            for log_path in boot.log_files {
+                spawn_log_file_tailer(log_path, state.clone());
+            }
+
+            let ingest_cfg = IngestConfig::from_env();
+
+            let http_listener = tokio::net::TcpListener::bind(&ingest_cfg.otlp_http_addr).await?;
+            let muob_listener = tokio::net::TcpListener::bind(&ingest_cfg.muob_tcp_addr).await?;
+
+            tracing::info!(
+                otlp_http_addr = %ingest_cfg.otlp_http_addr,
+                "Listening for loopback OTLP/HTTP telemetry"
+            );
+            tracing::info!(
+                muob_tcp_addr = %ingest_cfg.muob_tcp_addr,
+                "Listening for loopback native MUOB Arrow IPC telemetry"
+            );
+
+            let mtls_handle = if let Some(ref mtls_addr) = ingest_cfg.otlp_mtls_addr {
+                let tls_srv_cfg = Arc::new(build_tls_server_config(
+                    &boot.ca_cert_path,
+                    &boot.server_cert_path,
+                    &boot.server_key_path,
+                )?);
+                let mtls_listener = tokio::net::TcpListener::bind(mtls_addr).await?;
+                tracing::info!(
+                    otlp_mtls_addr = %mtls_addr,
+                    "Listening for step-ca mTLS OTLP/HTTP telemetry"
+                );
+                let mtls_state = state.clone();
+                Some(tokio::spawn(async move {
+                    if let Err(e) = serve_otlp_mtls_listener(mtls_listener, mtls_state, tls_srv_cfg).await {
+                        tracing::error!(error = %e, "OTLP mTLS server terminated with error");
+                    }
+                }))
+            } else {
+                None
+            };
+
+            let http_server = axum::serve(http_listener, build_otlp_router(state.clone()));
+            let muob_server = serve_muob_tcp_listener(muob_listener, state);
+
+            tokio::select! {
+                res = http_server => {
+                    if let Err(e) = res {
+                        tracing::error!(error = %e, "OTLP/HTTP server terminated with error");
+                    }
+                }
+                res = muob_server => {
+                    if let Err(e) = res {
+                        tracing::error!(error = %e, "MUOB Arrow IPC TCP server terminated with error");
+                    }
+                }
+                _ = tokio::signal::ctrl_c() => {
+                    tracing::info!("Received shutdown signal; stopping mu-observable-collector");
                 }
             }
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("Received shutdown signal; stopping mu-observable-collector");
+            if let Some(h) = mtls_handle {
+                h.abort();
             }
-        }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        })?;
     }
 
     Ok(())
@@ -460,8 +560,12 @@ mod tests {
         let legacy_cert = legacy_cfg.join("tls/client.crt");
         let canon_key = canon_cfg.join("tls/client.key");
         let legacy_key = legacy_cfg.join("tls/client.key");
+        let canon_srv_cert = canon_cfg.join("tls/server.crt");
+        let legacy_srv_cert = legacy_cfg.join("tls/server.crt");
+        let canon_srv_key = canon_cfg.join("tls/server.key");
+        let legacy_srv_key = legacy_cfg.join("tls/server.key");
 
-        // 1. Neither canonical nor legacy exists -> canonical paths preferred
+        // 1. Neither canonical nor legacy exists -> canonical paths preferred, Landlock default-on
         let empty: HashMap<&str, &str> = HashMap::new();
         let cfg_default = CollectorBootstrapConfig::resolve_with(
             |k| empty.get(k).map(|v| (*v).to_string()),
@@ -475,12 +579,19 @@ mod tests {
             &legacy_cert,
             &canon_key,
             &legacy_key,
+            &canon_srv_cert,
+            &legacy_srv_cert,
+            &canon_srv_key,
+            &legacy_srv_key,
         );
+        assert!(cfg_default.enforce_landlock);
         assert_eq!(cfg_default.state_dir, canon_state);
         assert_eq!(cfg_default.config_dir, canon_cfg);
         assert_eq!(cfg_default.ca_cert_path, canon_ca);
         assert_eq!(cfg_default.client_cert_path, canon_cert);
         assert_eq!(cfg_default.client_key_path, canon_key);
+        assert_eq!(cfg_default.server_cert_path, canon_srv_cert);
+        assert_eq!(cfg_default.server_key_path, canon_srv_key);
 
         // 2. Only legacy files/dirs exist -> falls back to legacy on disk
         std::fs::create_dir_all(&legacy_state).unwrap();
@@ -501,6 +612,10 @@ mod tests {
             &legacy_cert,
             &canon_key,
             &legacy_key,
+            &canon_srv_cert,
+            &legacy_srv_cert,
+            &canon_srv_key,
+            &legacy_srv_key,
         );
         assert_eq!(cfg_legacy_disk.state_dir, legacy_state);
         assert_eq!(cfg_legacy_disk.config_dir, legacy_cfg);
@@ -535,6 +650,10 @@ mod tests {
             &legacy_cert,
             &canon_key,
             &legacy_key,
+            &canon_srv_cert,
+            &legacy_srv_cert,
+            &canon_srv_key,
+            &legacy_srv_key,
         );
         assert_eq!(cfg_legacy_env.node_id, "legacy-worker");
         assert_eq!(
@@ -603,6 +722,10 @@ mod tests {
             &legacy_cert,
             &canon_key,
             &legacy_key,
+            &canon_srv_cert,
+            &legacy_srv_cert,
+            &canon_srv_key,
+            &legacy_srv_key,
         );
         assert_eq!(cfg_canon_env.node_id, "worker-riscv64");
         assert_eq!(

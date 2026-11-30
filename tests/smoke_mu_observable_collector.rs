@@ -503,9 +503,12 @@ fn smoke_config_enforces_fail_closed_credentials_and_sandbox_plan() {
     )]);
     assert!(SmokeConfig::from_lookup(|k| missing_ca.get(k).cloned()).is_err());
 
-    // Startup sandbox plan validates cleanly
-    let plan = apply_collector_startup_sandbox(&CollectorSandboxConfig::default())
-        .expect("collector startup sandbox plan");
+    // Startup sandbox plan validates cleanly without mutating the test runner process
+    let plan = apply_collector_startup_sandbox(&CollectorSandboxConfig {
+        enforce_landlock_on_linux: false,
+        ..Default::default()
+    })
+    .expect("collector startup sandbox plan");
     assert!(!plan.landlock_rules.is_empty());
 }
 
