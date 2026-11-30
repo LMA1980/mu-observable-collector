@@ -78,9 +78,12 @@ async fn test_full_pipeline_ingest_scrub_wal_mtls_drain() {
     let dir = tempdir().unwrap();
     let pki = setup_pki(dir.path());
 
-    // 1. Verify MuIsolation KernelSandbox startup confinement plan
-    let sandbox_plan = apply_collector_startup_sandbox(&CollectorSandboxConfig::default())
-        .expect("startup sandbox plan");
+    // 1. Verify MuIsolation KernelSandbox startup confinement plan without mutating test runner
+    let sandbox_plan = apply_collector_startup_sandbox(&CollectorSandboxConfig {
+        enforce_landlock_on_linux: false,
+        ..Default::default()
+    })
+    .expect("startup sandbox plan");
     assert!(!sandbox_plan.landlock_rules.is_empty());
 
     // 2. Initialize file-backed EdgeRingWal and EdgeSecretScrubber

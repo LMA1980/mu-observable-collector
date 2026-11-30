@@ -3,6 +3,7 @@
 use crate::error::CollectorError;
 use crate::wal::EdgeRingWal;
 use mu_ci_isolation::{
+    apply_daemon_self_sandbox, detect_host_mac_posture, DaemonSandboxReport, DaemonSandboxSpec,
     EffectiveSandboxPolicy, IsolationBackend, KernelSandbox, LandlockRuleBuilder,
     NetworkEgressMode, SandboxBackendKind, SandboxExecutionPlan,
 };
@@ -43,6 +44,9 @@ pub struct CollectorSandboxConfig {
     pub arch: String,
     pub state_dir: PathBuf,
     pub config_dir: PathBuf,
+    pub wal_path: Option<PathBuf>,
+    pub log_files: Vec<PathBuf>,
+    pub tls_dir: Option<PathBuf>,
     pub memlock_limit_kb: u64,
     pub max_pids: u32,
     pub max_memory_mb: u64,
@@ -63,31 +67,84 @@ impl Default for CollectorSandboxConfig {
             arch,
             state_dir: PathBuf::from(DEFAULT_COLLECTOR_STATE_DIR),
             config_dir: PathBuf::from(DEFAULT_COLLECTOR_CONFIG_DIR),
+            wal_path: None,
+            log_files: Vec::new(),
+            tls_dir: None,
             memlock_limit_kb: 65_536, // 64 MiB bounded memlock ceiling
             max_pids: 64,
             max_memory_mb: 512,
             max_cpu_cores: 2,
-            enforce_landlock_on_linux: false,
+            enforce_landlock_on_linux: true,
         }
     }
 }
 
+fn normalize_absolute_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        PathBuf::from("/").join(path)
+    }
+}
+
+fn push_unique_path(list: &mut Vec<PathBuf>, path: PathBuf) {
+    if !list.iter().any(|existing| existing == &path) {
+        list.push(path);
+    }
+}
+
 /// Builds the [`EffectiveSandboxPolicy`] for `mu-observable-collector` allowlisting
-/// `/var/lib/mu-observable-collector` (read/write) and `/etc/mu-observable-collector` (read-only)
-/// along with bounded cgroupv2 and `RLIMIT_MEMLOCK` ceilings.
+/// `/var/lib/mu-observable-collector` (read/write), `/etc/mu-observable-collector` (read-only),
+/// TLS/resolver/journal/thermal paths, configured WAL and tail file parents, and bounded ceilings.
 #[must_use]
 pub fn build_collector_sandbox_policy(cfg: &CollectorSandboxConfig) -> EffectiveSandboxPolicy {
+    let abs_config_dir = normalize_absolute_path(&cfg.config_dir);
+    let abs_state_dir = normalize_absolute_path(&cfg.state_dir);
+
+    let mut read_paths = vec![
+        abs_config_dir,
+        abs_state_dir.clone(),
+        PathBuf::from("/etc/resolv.conf"),
+        PathBuf::from("/etc/hosts"),
+        PathBuf::from("/etc/ssl"),
+        PathBuf::from("/etc/muobserve-collector"),
+        PathBuf::from("/etc/mu-observable-collector"),
+        PathBuf::from("/var/log/journal"),
+        PathBuf::from("/run/log/journal"),
+        PathBuf::from("/sys/class/thermal"),
+        PathBuf::from("/sys/devices"),
+        PathBuf::from("/proc"),
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib64"),
+        PathBuf::from("/usr"),
+        PathBuf::from("/dev"),
+    ];
+    if let Some(ref tls_dir) = cfg.tls_dir {
+        push_unique_path(&mut read_paths, normalize_absolute_path(tls_dir));
+    }
+    for log_file in &cfg.log_files {
+        let abs_log = normalize_absolute_path(log_file);
+        if let Some(parent) = abs_log.parent().filter(|p| !p.as_os_str().is_empty()) {
+            push_unique_path(&mut read_paths, parent.to_path_buf());
+        }
+    }
+
+    let mut write_paths = vec![abs_state_dir, PathBuf::from("/tmp")];
+    if let Some(ref wal_path) = cfg.wal_path {
+        let abs_wal = normalize_absolute_path(wal_path);
+        if let Some(parent) = abs_wal.parent().filter(|p| !p.as_os_str().is_empty()) {
+            push_unique_path(&mut write_paths, parent.to_path_buf());
+        }
+    }
+
     EffectiveSandboxPolicy {
         node_id: cfg.node_id.clone(),
         arch: cfg.arch.clone(),
         backend: SandboxBackendKind::Kernel,
-        read_paths: vec![
-            cfg.config_dir.clone(),
-            cfg.state_dir.clone(),
-            PathBuf::from("/usr"),
-            PathBuf::from("/lib"),
-        ],
-        write_paths: vec![cfg.state_dir.clone()],
+        read_paths,
+        write_paths,
         exec_paths: vec![PathBuf::from("/usr/local/bin"), PathBuf::from("/usr/bin")],
         network_mode: NetworkEgressMode::RestrictedCidrs(vec!["192.0.2.0/24".to_string()]),
         memlock_limit_kb: cfg.memlock_limit_kb,
@@ -96,29 +153,68 @@ pub fn build_collector_sandbox_policy(cfg: &CollectorSandboxConfig) -> Effective
         max_cpu_cores: cfg.max_cpu_cores,
         cpu_affinity_mask: Some(0x00FF),
         require_set_ai_thread: false,
+        bind_tcp_ports: Vec::new(),
+        connect_tcp_ports: Vec::new(),
+        selinux_exec_context: None,
+        strict_write_paths: false,
     }
 }
 
-/// Validates and lowers the `MuIsolation` [`KernelSandbox`] startup confinement plan
-/// (Landlock V3+ ruleset allowlisting `/var/lib/mu-observable-collector` and `/etc/mu-observable-collector`
-/// + cgroupv2 resource ceilings + seccomp-BPF plan).
+/// Validates and applies the `MuIsolation` [`KernelSandbox`] startup confinement plan
+/// (Landlock V3+ ruleset, `PR_SET_NO_NEW_PRIVS`, bounded `RLIMIT_MEMLOCK`, and MAC posture).
 pub fn apply_collector_startup_sandbox(
     cfg: &CollectorSandboxConfig,
 ) -> Result<SandboxExecutionPlan, CollectorError> {
+    let (plan, _) = apply_collector_startup_sandbox_report(cfg)?;
+    Ok(plan)
+}
+
+/// Validates and applies startup self-confinement, returning both the [`SandboxExecutionPlan`]
+/// and the [`DaemonSandboxReport`] kernel enforcement proof.
+pub fn apply_collector_startup_sandbox_report(
+    cfg: &CollectorSandboxConfig,
+) -> Result<(SandboxExecutionPlan, DaemonSandboxReport), CollectorError> {
     let policy = build_collector_sandbox_policy(cfg);
     let sandbox = KernelSandbox::new();
     let argv = vec![OsString::from("/usr/local/bin/mu-observable-collector")];
     let plan = sandbox.build_execution_plan(&policy, &argv)?;
 
-    if cfg.enforce_landlock_on_linux {
-        LandlockRuleBuilder::apply_rules(&plan.landlock_rules)?;
+    let report = if cfg.enforce_landlock_on_linux {
+        let spec = DaemonSandboxSpec {
+            service_name: "mu-observable-collector".to_string(),
+            memlock_limit_kb: cfg.memlock_limit_kb,
+            enforce_landlock: true,
+            set_no_new_privs: true,
+            require_selinux: false,
+            require_apparmor: false,
+            read_paths: policy.read_paths.clone(),
+            write_paths: policy.write_paths.clone(),
+            exec_paths: policy.exec_paths.clone(),
+            bind_tcp_ports: Vec::new(),
+            connect_tcp_ports: Vec::new(),
+            scope_abstract_unix: false,
+            scope_signal: false,
+        };
+        apply_daemon_self_sandbox(&spec)?
     } else {
         // Validate rule normalization invariants without mutating the test runner process
         #[cfg(not(target_os = "linux"))]
         LandlockRuleBuilder::apply_rules(&plan.landlock_rules)?;
-    }
+        let _ = LandlockRuleBuilder::build_rules_from_paths(
+            &policy.read_paths,
+            &policy.write_paths,
+            &policy.exec_paths,
+        )?;
+        DaemonSandboxReport {
+            service_name: "mu-observable-collector".to_string(),
+            memlock_bytes: cfg.memlock_limit_kb.saturating_mul(1024),
+            no_new_privs: false,
+            landlock: None,
+            mac_posture: detect_host_mac_posture(),
+        }
+    };
 
-    Ok(plan)
+    Ok((plan, report))
 }
 
 /// Configuration for the `step-ca` mutual TLS upstream batch forwarder.
@@ -459,15 +555,53 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn test_muisolation_kernel_sandbox_startup_confinement_rules() {
+        let default_cfg = CollectorSandboxConfig::default();
+        assert!(
+            default_cfg.enforce_landlock_on_linux,
+            "CollectorSandboxConfig::default() must enable Landlock by default on Linux"
+        );
+
         let cfg = CollectorSandboxConfig {
             node_id: "worker-riscv64".to_string(),
             arch: "riscv64gc".to_string(),
+            wal_path: Some(PathBuf::from("/var/lib/custom-wal/wal.duckdb")),
+            log_files: vec![PathBuf::from("/var/log/custom/app.log")],
+            enforce_landlock_on_linux: false,
             ..Default::default()
         };
-        let plan = apply_collector_startup_sandbox(&cfg).expect("build collector sandbox plan");
+        let (plan, report) =
+            apply_collector_startup_sandbox_report(&cfg).expect("build collector sandbox plan");
         assert_eq!(plan.backend, SandboxBackendKind::Kernel);
         assert_eq!(plan.memlock_bytes, 65_536 * 1024);
+        assert_eq!(report.service_name, "mu-observable-collector");
+        assert!(report.landlock.is_none());
+
+        for expected_ro in [
+            "/etc/resolv.conf",
+            "/etc/hosts",
+            "/etc/ssl",
+            "/etc/muobserve-collector",
+            "/etc/mu-observable-collector",
+            "/var/log/journal",
+            "/run/log/journal",
+            "/sys/class/thermal",
+            "/sys/devices",
+            "/proc",
+            "/lib",
+            "/lib64",
+            "/usr",
+            "/dev",
+            "/var/log/custom",
+        ] {
+            assert!(
+                plan.landlock_rules
+                    .iter()
+                    .any(|r| r.path == Path::new(expected_ro)),
+                "missing Landlock read rule for {expected_ro}"
+            );
+        }
 
         let etc_rule = plan
             .landlock_rules
@@ -482,6 +616,20 @@ mod tests {
             .find(|r| r.path == Path::new("/var/lib/mu-observable-collector"))
             .expect("/var/lib/mu-observable-collector Landlock rule");
         assert_eq!(var_rule.access_mask, READ_ACCESS | WRITE_ACCESS);
+
+        let wal_rule = plan
+            .landlock_rules
+            .iter()
+            .find(|r| r.path == Path::new("/var/lib/custom-wal"))
+            .expect("custom WAL parent Landlock rule");
+        assert_eq!(wal_rule.access_mask, WRITE_ACCESS);
+
+        let tmp_rule = plan
+            .landlock_rules
+            .iter()
+            .find(|r| r.path == Path::new("/tmp"))
+            .expect("/tmp Landlock rule");
+        assert_eq!(tmp_rule.access_mask, WRITE_ACCESS);
 
         let bin_rule = plan
             .landlock_rules

@@ -37,11 +37,13 @@ pub const DEFAULT_LOG_DEDUP_CAPACITY: usize = 16_384;
 const FNV1A_64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_64_PRIME: u64 = 0x0100_0000_01b3;
 
-/// Configuration for the node-local OTLP HTTP and native `MUOB` Arrow IPC ingestion listeners.
+/// Configuration for the node-local OTLP HTTP, optional `step-ca` mTLS OTLP HTTP, and
+/// native `MUOB` Arrow IPC ingestion listeners.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestConfig {
     pub otlp_http_addr: String,
     pub muob_tcp_addr: String,
+    pub otlp_mtls_addr: Option<String>,
 }
 
 impl Default for IngestConfig {
@@ -49,14 +51,15 @@ impl Default for IngestConfig {
         Self {
             otlp_http_addr: DEFAULT_OTLP_HTTP_ADDR.to_string(),
             muob_tcp_addr: DEFAULT_MUOB_TCP_ADDR.to_string(),
+            otlp_mtls_addr: None,
         }
     }
 }
 
 impl IngestConfig {
-    /// Resolves [`IngestConfig`] from `MU_OBSERVABLE_COLLECTOR_OTLP_HTTP_ADDR` and
-    /// `MU_OBSERVABLE_COLLECTOR_MUOB_TCP_ADDR` (with fallback to `MUOBSERVE_OTLP_HTTP_ADDR` and
-    /// `MUOBSERVE_MUOB_TCP_ADDR`), defaulting to [`DEFAULT_OTLP_HTTP_ADDR`] and [`DEFAULT_MUOB_TCP_ADDR`].
+    /// Resolves [`IngestConfig`] from `MU_OBSERVABLE_COLLECTOR_*` (with fallback to `MUOBSERVE_*`),
+    /// defaulting plaintext `otlp_http_addr` and `muob_tcp_addr` strictly to loopback
+    /// (`127.0.0.1:4318` and `127.0.0.1:4319`) and enabling `otlp_mtls_addr` when configured.
     #[must_use]
     pub fn from_env() -> Self {
         Self::from_env_with(|k| std::env::var(k).ok())
@@ -84,9 +87,17 @@ impl IngestConfig {
             &mut lookup,
         )
         .unwrap_or_else(|| DEFAULT_MUOB_TCP_ADDR.to_string());
+        let otlp_mtls_addr = crate::env_var_first_with(
+            &[
+                "MU_OBSERVABLE_COLLECTOR_OTLP_MTLS_ADDR",
+                "MUOBSERVE_OTLP_MTLS_ADDR",
+            ],
+            &mut lookup,
+        );
         Self {
             otlp_http_addr,
             muob_tcp_addr,
+            otlp_mtls_addr,
         }
     }
 }
@@ -1143,6 +1154,57 @@ pub async fn serve_muob_tcp_listener(
     }
 }
 
+/// Accepts and serves OTLP/HTTP requests over a `tokio-rustls` mutual TLS listener enforcing
+/// `step-ca` client certificate verification (`WebPkiClientVerifier`). Unauthenticated TLS/TCP
+/// clients are rejected during the TLS handshake before reaching the HTTP router.
+pub async fn serve_otlp_mtls_listener(
+    listener: TcpListener,
+    state: CollectorIngestState,
+    tls_config: Arc<rustls::ServerConfig>,
+) -> Result<(), CollectorError> {
+    use hyper::server::conn::http1;
+    use hyper_util::rt::TokioIo;
+    use hyper_util::service::TowerToHyperService;
+    use tokio_rustls::TlsAcceptor;
+
+    let acceptor = TlsAcceptor::from(tls_config);
+    let router = build_otlp_router(state);
+
+    loop {
+        match listener.accept().await {
+            Ok((tcp_stream, peer_addr)) => {
+                let acc = acceptor.clone();
+                let svc = TowerToHyperService::new(router.clone());
+                tokio::spawn(async move {
+                    match acc.accept(tcp_stream).await {
+                        Ok(tls_stream) => {
+                            let io = TokioIo::new(tls_stream);
+                            if let Err(e) = http1::Builder::new().serve_connection(io, svc).await {
+                                tracing::debug!(
+                                    %peer_addr,
+                                    error = %e,
+                                    "OTLP mTLS HTTP/1.1 connection closed"
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                %peer_addr,
+                                error = %e,
+                                "Rejected unauthenticated or invalid mTLS OTLP client"
+                            );
+                        }
+                    }
+                });
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "Failed to accept OTLP mTLS connection; retrying");
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        }
+    }
+}
+
 /// Binds a Unix domain socket listener at `socket_path` and handles a single `MUOB` Arrow IPC connection.
 #[cfg(unix)]
 pub async fn serve_muob_unix_once(
@@ -1747,9 +1809,123 @@ mod tests {
             ("MUOBSERVE_OTLP_HTTP_ADDR", "127.0.0.1:14318"),
             ("MU_OBSERVABLE_COLLECTOR_MUOB_TCP_ADDR", "0.0.0.0:24319"),
             ("MUOBSERVE_MUOB_TCP_ADDR", "127.0.0.1:14319"),
+            ("MU_OBSERVABLE_COLLECTOR_OTLP_MTLS_ADDR", "0.0.0.0:24320"),
+            ("MUOBSERVE_OTLP_MTLS_ADDR", "127.0.0.1:14320"),
         ]);
         let cfg_canon = IngestConfig::from_env_with(|k| both.get(k).map(|v| (*v).to_string()));
         assert_eq!(cfg_canon.otlp_http_addr, "0.0.0.0:24318");
         assert_eq!(cfg_canon.muob_tcp_addr, "0.0.0.0:24319");
+        assert_eq!(cfg_canon.otlp_mtls_addr.as_deref(), Some("0.0.0.0:24320"));
+    }
+
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn test_otlp_mtls_listener_accepts_verified_client_and_rejects_unauthenticated() {
+        use crate::forwarder::{build_tls_client_config, build_tls_server_config};
+        use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+        use rustls::pki_types::ServerName;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::TlsConnector;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut ca_params = CertificateParams::new(vec!["otlp-ca".to_string()]).unwrap();
+        ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca_params
+            .distinguished_name
+            .push(DnType::CommonName, "otlp-ca");
+        let ca_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+        let ca_issuer = Issuer::from_params(&ca_params, &ca_key);
+
+        let srv_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        let srv_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let srv_cert = srv_params.signed_by(&srv_key, &ca_issuer).unwrap();
+
+        let cli_params =
+            CertificateParams::new(vec!["mu-observable-sentinel.node-a".to_string()]).unwrap();
+        let cli_key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let cli_cert = cli_params.signed_by(&cli_key, &ca_issuer).unwrap();
+
+        let ca_path = dir.path().join("ca.crt");
+        let srv_cert_path = dir.path().join("server.crt");
+        let srv_key_path = dir.path().join("server.key");
+        let cli_cert_path = dir.path().join("client.crt");
+        let cli_key_path = dir.path().join("client.key");
+        std::fs::write(&ca_path, ca_cert.pem()).unwrap();
+        std::fs::write(&srv_cert_path, srv_cert.pem()).unwrap();
+        std::fs::write(&srv_key_path, srv_key.serialize_pem()).unwrap();
+        std::fs::write(&cli_cert_path, cli_cert.pem()).unwrap();
+        std::fs::write(&cli_key_path, cli_key.serialize_pem()).unwrap();
+
+        let srv_cfg = Arc::new(
+            build_tls_server_config(&ca_path, &srv_cert_path, &srv_key_path).expect("server tls"),
+        );
+        let cli_cfg = Arc::new(
+            build_tls_client_config(&ca_path, &cli_cert_path, &cli_key_path).expect("client tls"),
+        );
+
+        let wal = Arc::new(Mutex::new(EdgeRingWal::in_memory(1024 * 1024, 3600)));
+        let scrubber = Arc::new(EdgeSecretScrubber::default());
+        let state = CollectorIngestState::new(wal.clone(), scrubber, "node-a", "x86_64");
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            let _ = serve_otlp_mtls_listener(listener, state, srv_cfg).await;
+        });
+
+        // 1. Authenticated mTLS client succeeds on GET /healthz
+        let connector = TlsConnector::from(cli_cfg);
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let server_name = ServerName::try_from("127.0.0.1".to_string()).unwrap();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        tls.write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+        let mut resp = Vec::new();
+        tls.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK over mTLS, got: {resp_str}"
+        );
+
+        // 2. Unauthenticated TLS client (no client cert) must be rejected
+        let mut ca_reader = std::io::BufReader::new(std::fs::File::open(&ca_path).unwrap());
+        let ca_ders: Vec<rustls::pki_types::CertificateDer<'static>> =
+            rustls::pki_types::pem::PemObject::pem_reader_iter(&mut ca_reader)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        let mut root_store = rustls::RootCertStore::empty();
+        for c in ca_ders {
+            root_store.add(c).unwrap();
+        }
+        let no_auth_cfg = Arc::new(
+            rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth(),
+        );
+        let no_auth_conn = TlsConnector::from(no_auth_cfg);
+        let tcp2 = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let server_name2 = ServerName::try_from("127.0.0.1".to_string()).unwrap();
+        let res = match no_auth_conn.connect(server_name2, tcp2).await {
+            Err(_) => true,
+            Ok(mut s) => {
+                let _ = s
+                    .write_all(
+                        b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                let mut buf = Vec::new();
+                s.read_to_end(&mut buf).await.is_err() || buf.is_empty()
+            }
+        };
+        assert!(
+            res,
+            "unauthenticated TLS client must be rejected on OTLP mTLS listener"
+        );
+
+        srv_task.abort();
     }
 }
