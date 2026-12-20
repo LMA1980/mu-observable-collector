@@ -2,8 +2,10 @@
 
 use crate::error::CollectorError;
 use mu_observable_ipc::{
-    FLAG_HIGH_PRIORITY, MSG_TYPE_ARROW_BENCH_RUNS, MSG_TYPE_ARROW_OTEL_LOGS,
+    FLAG_HIGH_PRIORITY, MSG_TYPE_ARROW_BENCH_RUNS, MSG_TYPE_ARROW_CAD_DFM,
+    MSG_TYPE_ARROW_LOGBERT_ANOMALIES, MSG_TYPE_ARROW_MEDIA_PROVENANCE, MSG_TYPE_ARROW_OTEL_LOGS,
     MSG_TYPE_ARROW_OTEL_METRICS, MSG_TYPE_ARROW_OTEL_SPANS, MSG_TYPE_ARROW_TEST_RUNS,
+    MSG_TYPE_ARROW_UX_QOE,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -116,7 +118,9 @@ impl WalSignalPriority {
             return Self::HighCritical;
         }
         match msg_type {
-            MSG_TYPE_ARROW_TEST_RUNS | MSG_TYPE_ARROW_BENCH_RUNS => Self::HighCritical,
+            MSG_TYPE_ARROW_TEST_RUNS
+            | MSG_TYPE_ARROW_BENCH_RUNS
+            | MSG_TYPE_ARROW_LOGBERT_ANOMALIES => Self::HighCritical,
             MSG_TYPE_ARROW_OTEL_LOGS => {
                 if high_severity {
                     Self::HighCritical
@@ -124,7 +128,11 @@ impl WalSignalPriority {
                     Self::LowDebugLog
                 }
             }
-            MSG_TYPE_ARROW_OTEL_SPANS | MSG_TYPE_ARROW_OTEL_METRICS => Self::StandardSignal,
+            MSG_TYPE_ARROW_OTEL_SPANS
+            | MSG_TYPE_ARROW_OTEL_METRICS
+            | MSG_TYPE_ARROW_UX_QOE
+            | MSG_TYPE_ARROW_CAD_DFM
+            | MSG_TYPE_ARROW_MEDIA_PROVENANCE => Self::StandardSignal,
             _ => Self::StandardSignal,
         }
     }
