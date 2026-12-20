@@ -2,12 +2,17 @@
 
 use crate::error::CollectorError;
 use mu_observable_ipc::{
-    decode_benchmark_run_batch, decode_log_batch, decode_metric_batch, decode_span_batch,
-    decode_test_run_batch, encode_benchmark_run_batch, encode_log_batch, encode_metric_batch,
-    encode_span_batch, encode_test_run_batch, BenchmarkRunEntry, DeterministicSecretRedactor,
-    OtelLogEntry, OtelMetricEntry, OtelSpanEntry, SecretRedactor, TestCaseRunEntry,
-    MSG_TYPE_ARROW_BENCH_RUNS, MSG_TYPE_ARROW_OTEL_LOGS, MSG_TYPE_ARROW_OTEL_METRICS,
-    MSG_TYPE_ARROW_OTEL_SPANS, MSG_TYPE_ARROW_TEST_RUNS, REDACTED_PLACEHOLDER,
+    decode_benchmark_run_batch, decode_cad_dfm_batch, decode_log_batch,
+    decode_logbert_anomaly_batch, decode_media_provenance_batch, decode_metric_batch,
+    decode_span_batch, decode_test_run_batch, decode_ux_qoe_batch, encode_benchmark_run_batch,
+    encode_cad_dfm_batch, encode_log_batch, encode_logbert_anomaly_batch,
+    encode_media_provenance_batch, encode_metric_batch, encode_span_batch, encode_test_run_batch,
+    encode_ux_qoe_batch, BenchmarkRunEntry, CadDfmVerificationEntry, DeterministicSecretRedactor,
+    LogbertAnomalyEvent, MediaProvenanceAuditEntry, OtelLogEntry, OtelMetricEntry, OtelSpanEntry,
+    SecretRedactor, TestCaseRunEntry, UxQoeEventEntry, MSG_TYPE_ARROW_BENCH_RUNS,
+    MSG_TYPE_ARROW_CAD_DFM, MSG_TYPE_ARROW_LOGBERT_ANOMALIES, MSG_TYPE_ARROW_MEDIA_PROVENANCE,
+    MSG_TYPE_ARROW_OTEL_LOGS, MSG_TYPE_ARROW_OTEL_METRICS, MSG_TYPE_ARROW_OTEL_SPANS,
+    MSG_TYPE_ARROW_TEST_RUNS, MSG_TYPE_ARROW_UX_QOE, REDACTED_PLACEHOLDER,
 };
 
 /// Result of scrubbing an incoming `MUOB` Arrow IPC payload prior to WAL persistence.
@@ -156,6 +161,54 @@ impl EdgeSecretScrubber {
         }
     }
 
+    /// Scrubs a [`UxQoeEventEntry`] (route template, session ID, and attributes) in place.
+    pub fn scrub_ux_qoe_entry(&self, entry: &mut UxQoeEventEntry) {
+        entry.redact_in_place(self);
+    }
+
+    /// Scrubs a slice of [`UxQoeEventEntry`] records in place.
+    pub fn scrub_ux_qoe_batch(&self, entries: &mut [UxQoeEventEntry]) {
+        for entry in entries {
+            self.scrub_ux_qoe_entry(entry);
+        }
+    }
+
+    /// Scrubs a [`LogbertAnomalyEvent`] (`summary` and `log_keys`) in place.
+    pub fn scrub_logbert_anomaly_entry(&self, entry: &mut LogbertAnomalyEvent) {
+        entry.redact_in_place(self);
+    }
+
+    /// Scrubs a slice of [`LogbertAnomalyEvent`] records in place.
+    pub fn scrub_logbert_anomaly_batch(&self, entries: &mut [LogbertAnomalyEvent]) {
+        for entry in entries {
+            self.scrub_logbert_anomaly_entry(entry);
+        }
+    }
+
+    /// Scrubs a [`CadDfmVerificationEntry`] (`attributes_json` and `failure_mode`) in place.
+    pub fn scrub_cad_dfm_entry(&self, entry: &mut CadDfmVerificationEntry) {
+        entry.redact_in_place(self);
+    }
+
+    /// Scrubs a slice of [`CadDfmVerificationEntry`] records in place.
+    pub fn scrub_cad_dfm_batch(&self, entries: &mut [CadDfmVerificationEntry]) {
+        for entry in entries {
+            self.scrub_cad_dfm_entry(entry);
+        }
+    }
+
+    /// Scrubs a [`MediaProvenanceAuditEntry`] (`attributes_json` and `failure_reason`) in place.
+    pub fn scrub_media_provenance_entry(&self, entry: &mut MediaProvenanceAuditEntry) {
+        entry.redact_in_place(self);
+    }
+
+    /// Scrubs a slice of [`MediaProvenanceAuditEntry`] records in place.
+    pub fn scrub_media_provenance_batch(&self, entries: &mut [MediaProvenanceAuditEntry]) {
+        for entry in entries {
+            self.scrub_media_provenance_entry(entry);
+        }
+    }
+
     /// Decodes an incoming Arrow IPC frame payload according to `msg_type`, scrubs all sensitive fields
     /// in place, and re-encodes the scrubbed Arrow IPC stream for Edge WAL persistence.
     pub fn scrub_arrow_frame_payload(
@@ -214,6 +267,50 @@ impl EdgeSecretScrubber {
                 self.scrub_benchmark_run_batch(&mut benches);
                 let row_count = u32::try_from(benches.len()).unwrap_or(u32::MAX);
                 let scrubbed = encode_benchmark_run_batch(&benches)?;
+                Ok(ScrubbedArrowBatch {
+                    payload: scrubbed,
+                    row_count,
+                    high_priority: true,
+                })
+            }
+            MSG_TYPE_ARROW_UX_QOE => {
+                let mut events = decode_ux_qoe_batch(payload)?;
+                self.scrub_ux_qoe_batch(&mut events);
+                let row_count = u32::try_from(events.len()).unwrap_or(u32::MAX);
+                let scrubbed = encode_ux_qoe_batch(&events)?;
+                Ok(ScrubbedArrowBatch {
+                    payload: scrubbed,
+                    row_count,
+                    high_priority: true,
+                })
+            }
+            MSG_TYPE_ARROW_LOGBERT_ANOMALIES => {
+                let mut anomalies = decode_logbert_anomaly_batch(payload)?;
+                self.scrub_logbert_anomaly_batch(&mut anomalies);
+                let row_count = u32::try_from(anomalies.len()).unwrap_or(u32::MAX);
+                let scrubbed = encode_logbert_anomaly_batch(&anomalies)?;
+                Ok(ScrubbedArrowBatch {
+                    payload: scrubbed,
+                    row_count,
+                    high_priority: true,
+                })
+            }
+            MSG_TYPE_ARROW_CAD_DFM => {
+                let mut dfm = decode_cad_dfm_batch(payload)?;
+                self.scrub_cad_dfm_batch(&mut dfm);
+                let row_count = u32::try_from(dfm.len()).unwrap_or(u32::MAX);
+                let scrubbed = encode_cad_dfm_batch(&dfm)?;
+                Ok(ScrubbedArrowBatch {
+                    payload: scrubbed,
+                    row_count,
+                    high_priority: true,
+                })
+            }
+            MSG_TYPE_ARROW_MEDIA_PROVENANCE => {
+                let mut prov = decode_media_provenance_batch(payload)?;
+                self.scrub_media_provenance_batch(&mut prov);
+                let row_count = u32::try_from(prov.len()).unwrap_or(u32::MAX);
+                let scrubbed = encode_media_provenance_batch(&prov)?;
                 Ok(ScrubbedArrowBatch {
                     payload: scrubbed,
                     row_count,
@@ -287,10 +384,21 @@ fn is_sensitive_json_key(key: &str) -> bool {
             | "password"
             | "api_key"
             | "apikey"
+            | "x-api-key"
             | "secret"
             | "token"
             | "private_key"
             | "authorization"
+            | "cookie"
+            | "set-cookie"
+            | "query"
+            | "query_string"
+            | "url_query"
+            | "raw_url"
+            | "form_data"
+            | "keystrokes"
+            | "free_text"
+            | "raw_prompt"
     )
 }
 
@@ -395,5 +503,126 @@ mod tests {
         assert!(!summary.contains("secret_jwt_token_value"));
         assert!(!summary.contains("custom_env_token_secret_42"));
         assert!(summary.contains(REDACTED_PLACEHOLDER));
+    }
+
+    #[test]
+    fn test_scrub_ux_qoe_strips_url_queries_and_free_text() {
+        use mu_observable_ipc::UxEventKind;
+
+        let scrubber = EdgeSecretScrubber::with_secret_values(["edge_secret_99"]);
+        let events = vec![UxQoeEventEntry {
+            timestamp_unix_nano: 1_700_000_200_000_000_000,
+            session_id: "sess-01".to_string(),
+            trace_id: Some("4bf92f3577b34da6a3ce929d0e0e4736".to_string()),
+            span_id: Some("00f067aa0ba902b7".to_string()),
+            service_name: "mu-console".to_string(),
+            release_digest: "sha256:abcd".to_string(),
+            node_id: "node-a".to_string(),
+            route_template: "/jobs/:id".to_string(),
+            event_kind: UxEventKind::RageClick,
+            value_f64: 5.0,
+            count: 5,
+            stall_duration_ms: None,
+            lcp_ms: Some(1100.0),
+            inp_ms: Some(260.0),
+            cls_score: Some(0.08),
+            ttft_ms: None,
+            tpot_ms: None,
+            mos_score: None,
+            lpips_score: None,
+            media_modality: None,
+            attributes_json: r#"{"raw_url":"https://example.org/app?token=leak123","query_string":"p=secret","free_text":"typed user text","note":"see /api/v1?sig=deadbeef and edge_secret_99"}"#.to_string(),
+        }];
+        let raw_bytes = encode_ux_qoe_batch(&events).expect("encode ux qoe");
+        let res = scrubber
+            .scrub_arrow_frame_payload(MSG_TYPE_ARROW_UX_QOE, &raw_bytes)
+            .expect("scrub ux qoe");
+        assert_eq!(res.row_count, 1);
+        assert!(res.high_priority);
+
+        let decoded = decode_ux_qoe_batch(&res.payload).expect("decode scrubbed ux qoe");
+        let attrs = &decoded[0].attributes_json;
+        assert!(!attrs.contains("leak123"));
+        assert!(!attrs.contains("p=secret"));
+        assert!(!attrs.contains("typed user text"));
+        assert!(!attrs.contains("deadbeef"));
+        assert!(!attrs.contains("edge_secret_99"));
+        assert!(attrs.contains(REDACTED_PLACEHOLDER));
+    }
+
+    #[test]
+    fn test_scrub_logbert_dfm_and_provenance_arrow_batches() {
+        let scrubber = EdgeSecretScrubber::with_secret_values(["runtime_key_xyz"]);
+        let anomalies = vec![LogbertAnomalyEvent {
+            timestamp_unix_nano: 1_700_000_210_000_000_000,
+            node_id: "node-a".to_string(),
+            subsystem: mu_observable_ipc::LOGBERT_ANOMALY_SUBSYSTEM.to_string(),
+            source_stream: "kmsg".to_string(),
+            window_size: 8,
+            sequence_len: 8,
+            anomaly_score: 0.91,
+            threshold: 0.75,
+            consecutive_hits: 2,
+            log_keys: vec!["kmsg.oom_kill".to_string()],
+            summary: "oom fault token=runtime_key_xyz".to_string(),
+            trace_id: None,
+            span_id: None,
+        }];
+        let raw = encode_logbert_anomaly_batch(&anomalies).expect("encode logbert");
+        let out = scrubber
+            .scrub_arrow_frame_payload(MSG_TYPE_ARROW_LOGBERT_ANOMALIES, &raw)
+            .expect("scrub logbert");
+        let dec = decode_logbert_anomaly_batch(&out.payload).expect("decode logbert");
+        assert!(!dec[0].summary.contains("runtime_key_xyz"));
+
+        let dfm = vec![CadDfmVerificationEntry {
+            timestamp_unix_nano: 1_700_000_220_000_000_000,
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+            span_id: "1122334455667788".to_string(),
+            service_name: "mu-bench".to_string(),
+            node_id: "node-a".to_string(),
+            artifact_id: "part-a".to_string(),
+            revision_tag: "v01".to_string(),
+            passed: true,
+            manifold_ok: true,
+            zero_warnings: true,
+            min_wall_mm: Some(1.6),
+            max_overhang_deg: Some(30.0),
+            hinge_clearance_mm: None,
+            thread_clearance_mm: None,
+            failure_mode: None,
+            duration_ms: 12.0,
+            attributes_json: r#"{"token":"runtime_key_xyz"}"#.to_string(),
+        }];
+        let raw_dfm = encode_cad_dfm_batch(&dfm).expect("encode dfm");
+        let out_dfm = scrubber
+            .scrub_arrow_frame_payload(MSG_TYPE_ARROW_CAD_DFM, &raw_dfm)
+            .expect("scrub dfm");
+        let dec_dfm = decode_cad_dfm_batch(&out_dfm.payload).expect("decode dfm");
+        assert!(!dec_dfm[0].attributes_json.contains("runtime_key_xyz"));
+
+        let prov = vec![MediaProvenanceAuditEntry {
+            timestamp_unix_nano: 1_700_000_230_000_000_000,
+            trace_id: "4bf92f3577b34da6a3ce929d0e0e4736".to_string(),
+            span_id: "8877665544332211".to_string(),
+            service_name: "jero-manager".to_string(),
+            node_id: "worker-riscv64".to_string(),
+            artifact_digest: "sha256:001122".to_string(),
+            modality: "image".to_string(),
+            verifier: "c2pa".to_string(),
+            passed: true,
+            bit_error_rate: None,
+            spoof_score: None,
+            manifest_valid: true,
+            failure_reason: None,
+            duration_ms: 5.5,
+            attributes_json: r#"{"api_key":"runtime_key_xyz"}"#.to_string(),
+        }];
+        let raw_prov = encode_media_provenance_batch(&prov).expect("encode prov");
+        let out_prov = scrubber
+            .scrub_arrow_frame_payload(MSG_TYPE_ARROW_MEDIA_PROVENANCE, &raw_prov)
+            .expect("scrub prov");
+        let dec_prov = decode_media_provenance_batch(&out_prov.payload).expect("decode prov");
+        assert!(!dec_prov[0].attributes_json.contains("runtime_key_xyz"));
     }
 }
