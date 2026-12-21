@@ -10,8 +10,15 @@ use mu_observable_ipc::{
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const EWAL_MAGIC: &[u8; 5] = b"EWAL\x02";
+const EWAL_RECORD_ENTRY: u8 = 0x01;
+const EWAL_HEADER_LEN: usize = EWAL_MAGIC.len() + 8;
+const EWAL_FIXED_RECORD_LEN: usize = 1 + 8 + 2 + 4 + 1 + 8 + 1 + 4;
+const EWAL_BUF_WRITER_CAP: usize = 256 * 1024;
 
 /// Default maximum Edge WAL capacity in bytes (`256 MiB` = `268_435_456` bytes).
 pub const DEFAULT_MAX_WAL_BYTES: usize = 256 * 1024 * 1024;
@@ -179,11 +186,99 @@ impl EdgeRingWalConfig {
     }
 }
 
-/// On-disk snapshot envelope persisted when `storage_path` is configured.
+/// On-disk snapshot envelope retained for reading legacy JSON WAL files.
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedWalState {
     next_seq_no: u64,
     entries: Vec<WalBatchEntry>,
+}
+
+const fn priority_to_u8(priority: WalSignalPriority) -> u8 {
+    match priority {
+        WalSignalPriority::LowDebugLog => 0,
+        WalSignalPriority::StandardSignal => 1,
+        WalSignalPriority::HighCritical => 2,
+    }
+}
+
+const fn priority_from_u8(raw: u8) -> Option<WalSignalPriority> {
+    match raw {
+        0 => Some(WalSignalPriority::LowDebugLog),
+        1 => Some(WalSignalPriority::StandardSignal),
+        2 => Some(WalSignalPriority::HighCritical),
+        _ => None,
+    }
+}
+
+fn write_ewal_entry<W: Write>(w: &mut W, entry: &WalBatchEntry) -> io::Result<()> {
+    let payload_len = u32::try_from(entry.payload.len()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WAL entry payload length exceeds u32::MAX",
+        )
+    })?;
+    w.write_all(&[EWAL_RECORD_ENTRY])?;
+    w.write_all(&entry.seq_no.to_le_bytes())?;
+    w.write_all(&entry.msg_type.to_le_bytes())?;
+    w.write_all(&entry.flags.to_le_bytes())?;
+    w.write_all(&[priority_to_u8(entry.priority)])?;
+    w.write_all(&entry.created_at_secs.to_le_bytes())?;
+    w.write_all(&[u8::from(entry.acked)])?;
+    w.write_all(&payload_len.to_le_bytes())?;
+    w.write_all(&entry.payload)?;
+    Ok(())
+}
+
+fn decode_ewal_state(bytes: &[u8]) -> Option<(u64, Vec<WalBatchEntry>)> {
+    if bytes.len() < EWAL_HEADER_LEN || &bytes[..EWAL_MAGIC.len()] != EWAL_MAGIC {
+        return None;
+    }
+    let next_seq_no = u64::from_le_bytes(bytes[EWAL_MAGIC.len()..EWAL_HEADER_LEN].try_into().ok()?);
+    let mut entries = Vec::new();
+    let mut offset = EWAL_HEADER_LEN;
+    while offset < bytes.len() {
+        if bytes.len() - offset < EWAL_FIXED_RECORD_LEN {
+            break;
+        }
+        let rec = &bytes[offset..];
+        if rec[0] != EWAL_RECORD_ENTRY {
+            break;
+        }
+        let seq_no = u64::from_le_bytes(rec[1..9].try_into().ok()?);
+        let msg_type = u16::from_le_bytes(rec[9..11].try_into().ok()?);
+        let flags = u32::from_le_bytes(rec[11..15].try_into().ok()?);
+        let Some(priority) = priority_from_u8(rec[15]) else {
+            break;
+        };
+        let created_at_secs = u64::from_le_bytes(rec[16..24].try_into().ok()?);
+        let acked = match rec[24] {
+            0 => false,
+            1 => true,
+            _ => break,
+        };
+        let payload_len = u32::from_le_bytes(rec[25..29].try_into().ok()?) as usize;
+        let payload_end = offset
+            .checked_add(EWAL_FIXED_RECORD_LEN)
+            .and_then(|start| start.checked_add(payload_len));
+        let Some(end) = payload_end else {
+            break;
+        };
+        if end > bytes.len() {
+            break;
+        }
+        let payload = bytes[offset + EWAL_FIXED_RECORD_LEN..end].to_vec();
+        entries.push(WalBatchEntry {
+            seq_no,
+            msg_type,
+            flags,
+            priority,
+            created_at_secs,
+            acked,
+            payload,
+        });
+        offset = end;
+    }
+    Some((next_seq_no, entries))
 }
 
 /// Bounded node-local ring-buffer WAL storing scrubbed Arrow IPC batches across network partitions.
@@ -194,6 +289,7 @@ pub struct EdgeRingWal {
     next_seq_no: u64,
     used_bytes: usize,
     entries: VecDeque<WalBatchEntry>,
+    on_disk_is_ewal: bool,
     evicted_acked_count: u64,
     evicted_expired_count: u64,
     evicted_disk_space_count: u64,
@@ -211,6 +307,7 @@ impl EdgeRingWal {
             next_seq_no: 1,
             used_bytes: 0,
             entries: VecDeque::new(),
+            on_disk_is_ewal: false,
             evicted_acked_count: 0,
             evicted_expired_count: 0,
             evicted_disk_space_count: 0,
@@ -222,9 +319,19 @@ impl EdgeRingWal {
             if path.exists() {
                 let bytes = fs::read(path)?;
                 if !bytes.is_empty() {
-                    let state: PersistedWalState = serde_json::from_slice(&bytes)?;
-                    wal.next_seq_no = state.next_seq_no.max(1);
-                    for entry in state.entries {
+                    let (next_seq_no, loaded_entries, is_ewal) = if bytes.starts_with(EWAL_MAGIC) {
+                        if let Some((next_seq, entries)) = decode_ewal_state(&bytes) {
+                            (next_seq, entries, true)
+                        } else {
+                            (1, Vec::new(), false)
+                        }
+                    } else {
+                        let state: PersistedWalState = serde_json::from_slice(&bytes)?;
+                        (state.next_seq_no, state.entries, false)
+                    };
+                    wal.next_seq_no = next_seq_no.max(1);
+                    wal.on_disk_is_ewal = is_ewal;
+                    for entry in loaded_entries {
                         wal.used_bytes += entry.payload.len();
                         if entry.seq_no >= wal.next_seq_no {
                             wal.next_seq_no = entry.seq_no + 1;
@@ -253,6 +360,7 @@ impl EdgeRingWal {
             next_seq_no: 1,
             used_bytes: 0,
             entries: VecDeque::new(),
+            on_disk_is_ewal: false,
             evicted_acked_count: 0,
             evicted_expired_count: 0,
             evicted_disk_space_count: 0,
@@ -315,12 +423,15 @@ impl EdgeRingWal {
             )));
         }
 
+        let mut evicted_any = false;
+
         // Step 1: Strict FIFO eviction of expired batches from the front by timestamp.
         while let Some(front) = self.entries.front() {
             if now_secs.saturating_sub(front.created_at_secs) > self.config.max_age_secs {
                 if let Some(removed) = self.entries.pop_front() {
                     self.used_bytes = self.used_bytes.saturating_sub(removed.payload.len());
                     self.evicted_expired_count += 1;
+                    evicted_any = true;
                 }
             } else {
                 break;
@@ -329,20 +440,21 @@ impl EdgeRingWal {
 
         // Prune acknowledged and any remaining expired batches when space is needed.
         if self.used_bytes + batch_len > self.config.max_wal_bytes {
-            self.evict_acknowledged();
+            evicted_any |= self.evict_acknowledged() > 0;
         }
         if self.used_bytes + batch_len > self.config.max_wal_bytes {
-            self.evict_expired(now_secs);
+            evicted_any |= self.evict_expired(now_secs) > 0;
         }
 
         // Step 2: Strict FIFO eviction when available physical disk space is below `min_free_disk_bytes`.
         // Evicts oldest entries from `front` until space is recovered or only the incoming entry remains.
         if self.is_disk_space_below_threshold() {
-            self.evict_acknowledged();
+            evicted_any |= self.evict_acknowledged() > 0;
             while !self.entries.is_empty() && self.is_disk_space_below_threshold() {
                 if let Some(removed) = self.entries.pop_front() {
                     self.used_bytes = self.used_bytes.saturating_sub(removed.payload.len());
                     self.evicted_disk_space_count += 1;
+                    evicted_any = true;
                     if removed.priority == WalSignalPriority::LowDebugLog {
                         self.dropped_low_priority_count += 1;
                     }
@@ -371,15 +483,18 @@ impl EdgeRingWal {
                         self.dropped_low_priority_count += 1;
                         return Ok(None);
                     }
+                    evicted_any = true;
                 }
             } else {
                 // Evict oldest LowDebugLog entries first if present, then strict FIFO (`pop_front()`).
                 while self.used_bytes + batch_len > self.config.max_wal_bytes {
                     if self.evict_oldest_with_priority(WalSignalPriority::LowDebugLog) {
+                        evicted_any = true;
                         continue;
                     }
                     if let Some(removed) = self.entries.pop_front() {
                         self.used_bytes = self.used_bytes.saturating_sub(removed.payload.len());
+                        evicted_any = true;
                     } else {
                         break;
                     }
@@ -406,7 +521,11 @@ impl EdgeRingWal {
             payload,
         });
 
-        self.persist_to_disk()?;
+        if !evicted_any && self.on_disk_is_ewal {
+            self.append_entry_to_disk()?;
+        } else {
+            self.persist_to_disk()?;
+        }
         Ok(Some(seq_no))
     }
 
@@ -460,6 +579,36 @@ impl EdgeRingWal {
             self.persist_to_disk()?;
         }
         Ok(removed)
+    }
+
+    /// Marks `seq_no` as acknowledged in memory without persisting to disk.
+    /// Returns `true` when the entry exists and transitioned from unacknowledged to acknowledged.
+    pub fn mark_acknowledged_in_memory(&mut self, seq_no: u64) -> bool {
+        for entry in &mut self.entries {
+            if entry.seq_no == seq_no {
+                let newly_marked = !entry.acked;
+                entry.acked = true;
+                return newly_marked;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if at least one unacknowledged batch is buffered.
+    #[must_use]
+    pub fn has_pending(&self) -> bool {
+        self.entries.iter().any(|e| !e.acked)
+    }
+
+    /// Returns up to `max_batches` unacknowledged batches in ascending sequence order.
+    #[must_use]
+    pub fn next_pending_chunk(&self, max_batches: usize) -> Vec<WalBatchEntry> {
+        self.entries
+            .iter()
+            .filter(|e| !e.acked)
+            .take(max_batches.max(1))
+            .cloned()
+            .collect()
     }
 
     /// Returns all unacknowledged (`!acked`) batches in ascending sequence order.
@@ -607,6 +756,29 @@ impl EdgeRingWal {
         false
     }
 
+    fn append_entry_to_disk(&mut self) -> Result<(), CollectorError> {
+        let Some(ref path) = self.config.storage_path else {
+            return Ok(());
+        };
+        let Some(entry) = self.entries.back() else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        self.disk_write_count += 1;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)?;
+        let mut writer = BufWriter::with_capacity(EWAL_BUF_WRITER_CAP, file);
+        write_ewal_entry(&mut writer, entry)?;
+        writer.flush()?;
+        Ok(())
+    }
+
     fn persist_to_disk(&mut self) -> Result<(), CollectorError> {
         let Some(ref path) = self.config.storage_path else {
             return Ok(());
@@ -619,16 +791,21 @@ impl EdgeRingWal {
         self.disk_write_count += 1;
         if self.entries.is_empty() {
             let _ = fs::File::create(path)?;
+            self.on_disk_is_ewal = false;
             return Ok(());
         }
-        let state = PersistedWalState {
-            next_seq_no: self.next_seq_no,
-            entries: self.entries.iter().cloned().collect(),
-        };
-        let encoded = serde_json::to_vec(&state)?;
         let tmp_path = path.with_extension("duckdb.tmp");
-        fs::write(&tmp_path, &encoded)?;
+        let file = fs::File::create(&tmp_path)?;
+        let mut writer = BufWriter::with_capacity(EWAL_BUF_WRITER_CAP, file);
+        writer.write_all(EWAL_MAGIC)?;
+        writer.write_all(&self.next_seq_no.to_le_bytes())?;
+        for entry in &self.entries {
+            write_ewal_entry(&mut writer, entry)?;
+        }
+        writer.flush()?;
+        drop(writer);
         fs::rename(&tmp_path, path)?;
+        self.on_disk_is_ewal = true;
         Ok(())
     }
 }
@@ -1006,5 +1183,65 @@ mod tests {
         assert_eq!(wal.disk_write_count(), 4);
         assert!(wal.is_empty());
         assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn test_legacy_json_wal_reloads_and_migrates_to_binary_ewal() {
+        let dir = tempdir().expect("tempdir");
+        let wal_path = dir.path().join("wal_legacy.duckdb");
+        let legacy_state = PersistedWalState {
+            next_seq_no: 3,
+            entries: vec![
+                WalBatchEntry {
+                    seq_no: 1,
+                    msg_type: MSG_TYPE_ARROW_OTEL_SPANS,
+                    flags: 0,
+                    priority: WalSignalPriority::StandardSignal,
+                    created_at_secs: 1000,
+                    acked: false,
+                    payload: vec![0xAB; 64],
+                },
+                WalBatchEntry {
+                    seq_no: 2,
+                    msg_type: MSG_TYPE_ARROW_OTEL_LOGS,
+                    flags: FLAG_HIGH_PRIORITY,
+                    priority: WalSignalPriority::HighCritical,
+                    created_at_secs: 1001,
+                    acked: false,
+                    payload: vec![0xCD; 64],
+                },
+            ],
+        };
+        let json_bytes = serde_json::to_vec(&legacy_state).unwrap();
+        fs::write(&wal_path, &json_bytes).unwrap();
+
+        let mut wal = EdgeRingWal::open(&wal_path, 4096, 86_400).expect("reload legacy JSON wal");
+        assert_eq!(wal.len(), 2);
+        assert!(wal.has_pending());
+        assert!(!wal.on_disk_is_ewal);
+
+        // Appending after legacy reload compacts once into binary EWAL format
+        wal.append_at(
+            MSG_TYPE_ARROW_OTEL_SPANS,
+            0,
+            WalSignalPriority::StandardSignal,
+            vec![0xEF; 16],
+            1002,
+        )
+        .unwrap();
+        assert!(wal.on_disk_is_ewal);
+        let migrated_bytes = fs::read(&wal_path).unwrap();
+        assert!(migrated_bytes.starts_with(EWAL_MAGIC));
+        assert!(migrated_bytes.len() < json_bytes.len());
+
+        // Acking & truncating seq 1 keeps binary EWAL and persists seq 2 and 3
+        assert!(wal.acknowledge_and_truncate(1).unwrap());
+        let reloaded = EdgeRingWal::open(&wal_path, 4096, 86_400).expect("reload migrated EWAL");
+        let seqs: Vec<u64> = reloaded
+            .pending_batches()
+            .into_iter()
+            .map(|e| e.seq_no)
+            .collect();
+        assert_eq!(seqs, vec![2, 3]);
     }
 }

@@ -340,8 +340,10 @@ pub fn build_tls_server_config(
     Ok(server_config)
 }
 
+const FORWARD_FLUSH_CHUNK_SIZE: usize = 256;
+
 /// Streams unacknowledged batches from [`EdgeRingWal`] over `tokio-rustls` mutual TLS to `MuObserve`,
-/// truncating acknowledged batches upon receiving [`WalBatchAck`].
+/// truncating acknowledged batches in chunks upon receiving [`WalBatchAck`].
 pub struct MtlsForwarder {
     config: MtlsForwarderConfig,
     wal: Arc<Mutex<EdgeRingWal>>,
@@ -373,49 +375,72 @@ impl MtlsForwarder {
     }
 
     /// Streams all currently pending WAL batches over an established bidirectional stream,
-    /// reading a [`WalBatchAck`] for each batch and truncating acknowledged entries from the WAL.
+    /// reading a [`WalBatchAck`] for each batch and truncating acknowledged entries once per chunk.
     pub async fn forward_over_stream<S>(&self, stream: &mut S) -> Result<usize, CollectorError>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let pending = {
-            let wal = self.wal.lock().await;
-            wal.pending_batches()
-        };
-
-        if pending.is_empty() {
-            return Ok(0);
-        }
-
         let fory = shared_fory_registry()?;
         let mut acked_count = 0usize;
 
-        for batch in pending {
-            let payload_len = u32::try_from(batch.payload.len()).map_err(|_| {
-                CollectorError::InvalidPayload("Batch payload exceeds u32::MAX".to_string())
-            })?;
-            let header = IpcHeader::new(batch.msg_type, payload_len, batch.flags, batch.seq_no);
-            write_frame(stream, &header, &batch.payload).await?;
-
-            let (ack_hdr, ack_payload) = read_frame(stream).await?;
-            let ack = decode_wal_ack_frame(fory, ack_hdr.msg_type, &ack_payload)?;
-
-            if !ack.ok {
-                return Err(CollectorError::UpstreamRejected(
-                    ack.error_message
-                        .unwrap_or_else(|| format!("Upstream rejected batch seq {}", batch.seq_no)),
-                ));
+        loop {
+            let chunk = {
+                let wal = self.wal.lock().await;
+                wal.next_pending_chunk(FORWARD_FLUSH_CHUNK_SIZE)
+            };
+            if chunk.is_empty() {
+                break;
             }
 
-            let target_seq = if ack.sequence == 0 {
-                batch.seq_no
-            } else {
-                ack.sequence
-            };
+            let mut unflushed_acks = 0usize;
+            let chunk_result: Result<(), CollectorError> = async {
+                for batch in chunk {
+                    let payload_len = u32::try_from(batch.payload.len()).map_err(|_| {
+                        CollectorError::InvalidPayload("Batch payload exceeds u32::MAX".to_string())
+                    })?;
+                    let header =
+                        IpcHeader::new(batch.msg_type, payload_len, batch.flags, batch.seq_no);
+                    write_frame(stream, &header, &batch.payload).await?;
 
-            let mut wal = self.wal.lock().await;
-            wal.acknowledge_and_truncate(target_seq)?;
-            acked_count += 1;
+                    let (ack_hdr, ack_payload) = read_frame(stream).await?;
+                    let ack = decode_wal_ack_frame(fory, ack_hdr.msg_type, &ack_payload)?;
+
+                    if !ack.ok {
+                        return Err(CollectorError::UpstreamRejected(
+                            ack.error_message.unwrap_or_else(|| {
+                                format!("Upstream rejected batch seq {}", batch.seq_no)
+                            }),
+                        ));
+                    }
+
+                    let target_seq = if ack.sequence == 0 {
+                        batch.seq_no
+                    } else {
+                        ack.sequence
+                    };
+
+                    if self
+                        .wal
+                        .lock()
+                        .await
+                        .mark_acknowledged_in_memory(target_seq)
+                    {
+                        unflushed_acks += 1;
+                    }
+                    acked_count += 1;
+                }
+                Ok(())
+            }
+            .await;
+
+            if unflushed_acks > 0 {
+                if let Err(flush_err) = self.wal.lock().await.truncate_acknowledged() {
+                    if chunk_result.is_ok() {
+                        return Err(flush_err);
+                    }
+                }
+            }
+            chunk_result?;
         }
 
         Ok(acked_count)
@@ -425,7 +450,7 @@ impl MtlsForwarder {
     pub async fn forward_pending_once(&self) -> Result<usize, CollectorError> {
         let has_pending = {
             let wal = self.wal.lock().await;
-            !wal.pending_batches().is_empty()
+            wal.has_pending()
         };
         if !has_pending {
             return Ok(0);
@@ -983,5 +1008,87 @@ mod tests {
         let wal_guard = wal.lock().await;
         assert!(wal_guard.pending_batches().is_empty());
         assert_eq!(wal_guard.evicted_acked_count(), 4);
+    }
+
+    #[cfg(not(miri))]
+    #[tokio::test]
+    async fn test_forward_over_stream_flushes_in_chunks_to_zero_bytes() {
+        let dir = tempdir().expect("tempdir");
+        let wal_path = dir.path().join("wal_chunked.duckdb");
+        let pki = generate_ephemeral_mtls_pki(dir.path());
+        let total_batches = 300usize;
+        let wal = Arc::new(Mutex::new(
+            EdgeRingWal::open(&wal_path, 4 * 1024 * 1024, 3600).expect("open wal"),
+        ));
+
+        {
+            let mut wal_guard = wal.lock().await;
+            for i in 0..total_batches {
+                wal_guard
+                    .append(
+                        MSG_TYPE_ARROW_OTEL_LOGS,
+                        FLAG_HIGH_PRIORITY,
+                        WalSignalPriority::HighCritical,
+                        vec![u8::try_from(i % 256).unwrap(); 16],
+                    )
+                    .unwrap();
+            }
+        }
+        let writes_before = wal.lock().await.disk_write_count();
+
+        let fwd_cfg = MtlsForwarderConfig {
+            upstream_addr: "127.0.0.1:0".to_string(),
+            server_name: "node-a".to_string(),
+            ca_cert_path: pki.ca_path,
+            client_cert_path: pki.client_cert_path,
+            client_key_path: pki.client_key_path,
+            initial_backoff_ms: 10,
+            max_backoff_ms: 50,
+            max_retries: 1,
+        };
+        let forwarder = MtlsForwarder::new(fwd_cfg, wal.clone()).expect("create forwarder");
+
+        let (mut client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let reg = shared_fory_registry().expect("shared registry");
+            let mut ack_buf = Vec::new();
+            for _ in 0..total_batches {
+                let (hdr, _) = read_frame(&mut server_stream).await.expect("read frame");
+                let ack = WalBatchAck {
+                    sequence: hdr.sequence,
+                    accepted_rows: 1,
+                    ok: true,
+                    error_message: None,
+                };
+                ack_buf.clear();
+                reg.serialize_to(&mut ack_buf, &ack).expect("serialize ack");
+                let ack_hdr = IpcHeader::new(
+                    MSG_TYPE_WAL_ACK,
+                    u32::try_from(ack_buf.len()).unwrap(),
+                    0,
+                    hdr.sequence,
+                );
+                write_frame(&mut server_stream, &ack_hdr, &ack_buf)
+                    .await
+                    .expect("write ack");
+            }
+        });
+
+        let acked = forwarder
+            .forward_over_stream(&mut client_stream)
+            .await
+            .expect("chunked forward");
+        server_task.await.expect("server task");
+        assert_eq!(acked, total_batches);
+
+        let wal_guard = wal.lock().await;
+        let flush_writes = wal_guard.disk_write_count() - writes_before;
+        let max_expected_flushes = total_batches.div_ceil(FORWARD_FLUSH_CHUNK_SIZE) as u64;
+        assert!(
+            flush_writes <= max_expected_flushes,
+            "expected at most {max_expected_flushes} flushes for {total_batches} batches, got {flush_writes}"
+        );
+        assert!(wal_guard.is_empty());
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), 0);
     }
 }
