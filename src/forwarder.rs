@@ -54,17 +54,25 @@ pub struct CollectorSandboxConfig {
     pub enforce_landlock_on_linux: bool,
 }
 
+/// Normalizes a host architecture string to a `MuIsolation`-supported architecture identifier.
+///
+/// Maps `"x86_64"` to `"x86_64"`, `"aarch64"` / `"arm64"` to `"aarch64"`, and `"riscv64"` /
+/// `"riscv64gc"` to `"riscv64gc"`. Empty or unsupported architecture strings fall back to
+/// `"riscv64gc"` so `KernelSandbox` seccomp plan generation always receives a supported target.
+fn normalize_host_arch(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "x86_64" => "x86_64".to_string(),
+        "aarch64" | "arm64" => "aarch64".to_string(),
+        "riscv64" | "riscv64gc" => "riscv64gc".to_string(),
+        _ => "riscv64gc".to_string(),
+    }
+}
+
 impl Default for CollectorSandboxConfig {
     fn default() -> Self {
-        let host_arch = std::env::consts::ARCH;
-        let arch = if matches!(host_arch, "x86_64" | "riscv64" | "riscv64gc") {
-            host_arch.to_string()
-        } else {
-            "riscv64gc".to_string()
-        };
         Self {
             node_id: "worker-riscv64".to_string(),
-            arch,
+            arch: normalize_host_arch(std::env::consts::ARCH),
             state_dir: PathBuf::from(DEFAULT_COLLECTOR_STATE_DIR),
             config_dir: PathBuf::from(DEFAULT_COLLECTOR_CONFIG_DIR),
             wal_path: None,
@@ -650,6 +658,25 @@ mod tests {
         assert_eq!(
             default_fwd.client_key_path,
             Path::new("/etc/mu-observable-collector/tls/client.key")
+        );
+    }
+
+    #[test]
+    fn test_normalize_host_arch() {
+        assert_eq!(normalize_host_arch("x86_64"), "x86_64");
+        assert_eq!(normalize_host_arch("aarch64"), "aarch64");
+        assert_eq!(normalize_host_arch("arm64"), "aarch64");
+        assert_eq!(normalize_host_arch("riscv64"), "riscv64gc");
+        assert_eq!(normalize_host_arch("riscv64gc"), "riscv64gc");
+        assert_eq!(normalize_host_arch("  ARM64 "), "aarch64");
+        assert_eq!(normalize_host_arch(""), "riscv64gc");
+        assert_eq!(normalize_host_arch("   "), "riscv64gc");
+        assert_eq!(normalize_host_arch("mips64"), "riscv64gc");
+
+        let default_cfg = CollectorSandboxConfig::default();
+        assert_eq!(
+            default_cfg.arch,
+            normalize_host_arch(std::env::consts::ARCH)
         );
     }
 
