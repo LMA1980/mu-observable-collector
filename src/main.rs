@@ -330,10 +330,38 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         tracing::info!(%upstream_addr, "Spawned step-ca mTLS upstream batch forwarder");
                         tokio::spawn(async move {
                             let mut interval = tokio::time::interval(Duration::from_secs(2));
+                            let mut consecutive_failures = 0u64;
                             loop {
                                 interval.tick().await;
-                                if let Err(e) = forwarder.forward_with_backoff().await {
-                                    tracing::debug!(error = %e, "Upstream WAL flush deferred");
+                                match forwarder.forward_with_backoff().await {
+                                    Ok(_) => {
+                                        if consecutive_failures > 0 {
+                                            tracing::info!(
+                                                consecutive_failures,
+                                                "Upstream WAL flush recovered"
+                                            );
+                                            consecutive_failures = 0;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        consecutive_failures =
+                                            consecutive_failures.saturating_add(1);
+                                        if consecutive_failures == 1
+                                            || consecutive_failures.is_multiple_of(15)
+                                        {
+                                            tracing::warn!(
+                                                error = %e,
+                                                consecutive_failures,
+                                                "Upstream WAL flush failed"
+                                            );
+                                        } else {
+                                            tracing::debug!(
+                                                error = %e,
+                                                consecutive_failures,
+                                                "Upstream WAL flush deferred"
+                                            );
+                                        }
+                                    }
                                 }
                             }
                         });

@@ -1,6 +1,6 @@
 [package]
 name = "mu-observable-collector"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Sandboxed node-level edge telemetry collector with OTLP/Arrow ingestion, streaming secret redaction, bounded DuckDB/Arrow ring-buffer WAL, and step-ca mTLS upstream streaming"
 license = "AGPL-3.0-only"
